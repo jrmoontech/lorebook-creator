@@ -283,6 +283,21 @@ var UI = {
     fillNothing: 'Every unlocked field is already filled. Tick "Also replace filled fields" to refresh them.',
     fillNoChanges: 'Nothing new to fill in.',
     fillDone: 'field(s) filled.',
+    apTitle: 'Add from a prompt',
+    apHint: 'Describe what the book needs. LoreBook Creator plans the entries for you to review, then writes them in batches.',
+    apPlaceholder: 'e.g. "Add the rival salvage crews: each tied to an existing faction, with a captain and a home dock."',
+    apCount: 'How many',
+    apCountAuto: 'as many as needed',
+    apPlan: 'Plan entries',
+    apPlanning: 'Planning...',
+    apReview: 'Untick, rename or re-categorize anything, then write.',
+    apWrite: 'Write N entries',
+    apWriting: 'Writing',
+    apAdded: 'entries added',
+    apFailed: 'failed; try those again',
+    apEmpty: 'Describe what to add first.',
+    apNothing: 'The plan came back empty (or only with entries the book already has).',
+    apPlanFailed: 'Could not read the plan. Try again.',
     instrPlaceholder: 'Instructions for the next action (Expand, add, Improve ✨, Convert, Fill fields): e.g. "make them rival salvage crews tied to existing factions"',
     instrPinHint: 'Pin: keep these instructions for every following action instead of clearing them after one.',
     fillTrimmed: 'entries were left out to fit your context size.',
@@ -497,6 +512,25 @@ var PROMPTS = {
         'FIELDS TO FILL:\n{{FIELD_LIST}}\n\n' +
         'Reply with one JSON object holding exactly these keys. Keep values concise: a short phrase for short fields, two to five sentences for the others. ' +
         'Use "" for a field the material says nothing about. Write in the language of the material.',
+
+    planAdditions:
+        'TASK: Plan new lorebook entries that fulfil the user\'s request below. For each new entry give its exact name, its category and a one-line purpose. ' +
+        'Do not plan subjects that already have an entry.\n\n' +
+        'USER REQUEST:\n{{REQUEST}}\n\n' +
+        '{{COUNT_RULE}}\n\n' +
+        'WORLD:\n{{WORLD_PARAMS}}\n\n' +
+        '{{EXISTING_ENTRIES_BLOCK}}' +
+        'Categories (use these exact names): ' + ENTRY_CATEGORIES.join(', ') + '.\n\n' +
+        'Reply with JSON only: {"entries":[{"name":"...","category":"...","purpose":"..."}]}',
+
+    writePlanned:
+        'TASK: Write the planned entries below for the user\'s request: one block per planned entry, carrying its ref="N" and using its exact name and category.\n\n' +
+        'USER REQUEST:\n{{REQUEST}}\n\n' +
+        'PLANNED ENTRIES IN THIS BATCH:\n{{PLAN}}\n\n' +
+        'THE WHOLE PLAN (entries being added alongside these; refer to them by these names where it matters):\n{{ALL_NAMES}}\n\n' +
+        '{{WRITTEN}}' +
+        'WORLD:\n{{WORLD_PARAMS}}\n\n' +
+        '{{EXISTING_ENTRIES_BLOCK}}',
 
     generateSingleEntry:
         'TASK: Write ONE new entry of type "{{ENTRY_TYPE}}" that fits this world. It must be a new subject, not one of the existing entries.\n' +
@@ -2376,6 +2410,158 @@ async function doUIFill() {
 }
 
 /* ══════════════════════════════════════
+   ADD FROM A PROMPT: plan → review → write in batches
+   ══════════════════════════════════════ */
+
+var LBC_PLAN_CAP = 60, LBC_WRITE_BATCH = 8;
+
+function lbcFill(tpl, map) {
+    var out = tpl;
+    Object.keys(map).forEach(function (k) { out = out.split('{{' + k + '}}').join(map[k]); });
+    return out;
+}
+
+async function doPlanAdditions(request, count) {
+    if (!lbcHasLLM()) throw new Error(T('noLLM'));
+    var n = parseInt(count, 10);
+    var prompt = lbcFill(PROMPTS.planAdditions, {
+        REQUEST: request,
+        COUNT_RULE: n > 0 ? 'Plan exactly ' + n + ' entries.' : 'Plan as many as the request needs: no more, no padding. At most ' + LBC_PLAN_CAP + '.',
+        WORLD_PARAMS: gatherWorldParams(),
+        EXISTING_ENTRIES_BLOCK: getExistingEntriesBlock()
+    });
+    var raw = await lbcGen({ system: DATA_GUIDE, prompt: prompt });
+    var data = parseJSON(raw);
+    var list = data && Array.isArray(data.entries) ? data.entries : (Array.isArray(data) ? data : null);
+    if (!list) throw new Error(T('apPlanFailed'));
+    var seen = {};
+    lbcData.entries.forEach(function (e) { seen[String(e._origComment || e.comment || '').trim().toLowerCase()] = 1; });
+    var plan = [];
+    list.forEach(function (it) {
+        var name = String((it && it.name) || '').trim();
+        if (!name || seen[name.toLowerCase()]) return;
+        seen[name.toLowerCase()] = 1;
+        plan.push({ name: name, category: canonicalizeCategory(it.category || 'Supplementary'), purpose: String(it.purpose || '').trim() });
+    });
+    return plan.slice(0, n > 0 ? Math.min(n, LBC_PLAN_CAP) : LBC_PLAN_CAP);
+}
+
+async function doWritePlanned(request, items, onProgress) {
+    if (!lbcHasLLM()) throw new Error(T('noLLM'));
+    var added = [], failed = 0, lastError = null;
+    var allNames = items.map(function (it) { return '- ' + it.name + ' (' + it.category + ')'; }).join('\n');
+    for (var c = 0; c < items.length; c += LBC_WRITE_BATCH) {
+        var part = items.slice(c, c + LBC_WRITE_BATCH);
+        if (onProgress) onProgress(c, items.length);
+        var plan = part.map(function (it, n) {
+            return '<plan ref="' + n + '" name="' + attrText(it.name) + '" category="' + attrText(it.category) + '">' + it.purpose + '</plan>';
+        }).join('\n');
+        var written = added.length ? 'ALREADY WRITTEN IN THIS RUN:\n' + added.map(function (e) { return '- ' + e.comment; }).join('\n') + '\n\n' : '';
+        var got = {};
+        try {
+            var raw = await lbcGen({ system: lbcLoreSystem(), prompt: lbcFill(PROMPTS.writePlanned, {
+                REQUEST: request, PLAN: plan, ALL_NAMES: allNames, WRITTEN: written,
+                WORLD_PARAMS: gatherWorldParams(), EXISTING_ENTRIES_BLOCK: getExistingEntriesBlock()
+            }) });
+            var blocks = [];
+            parseBlocks(raw).blocks.forEach(function (b, bi) {
+                var r = (b.ref === null || b.ref === undefined) ? bi : b.ref;
+                if (r < 0 || r >= part.length || got[r]) return;
+                got[r] = 1;
+                var it = part[r];                       // the plan's name and category win
+                b.name = it.name;
+                b.tag = it.category === 'Character' ? 'npc' : 'lore';
+                b.type = it.category;
+                b.content = lbcRetag(b.content, it.name, it.category);
+                blocks.push(b);
+            });
+            var fresh = blocksToEntries(blocks, lbcData.entries);
+            lbcData.entries = lbcData.entries.concat(fresh);
+            added = added.concat(fresh);
+        } catch (err) { lastError = err; E('Add from a prompt batch:', err); }
+        part.forEach(function (x, n) { if (!got[n]) failed++; });
+    }
+    if (!added.length && lastError) throw lastError;
+    await translateEntriesIfNeeded(added);
+    return { added: added, failed: failed };
+}
+
+function lbcShowAddPromptModal() {
+    $('#lbc-ap-modal, #lbc-ap-overlay').remove();
+    var h = '<div id="lbc-ap-overlay"></div><div id="lbc-ap-modal">' +
+        '<div class="lbc-le-head"><span>📝 ' + esc(T('apTitle')) + '</span><span class="lbc-le-x" id="lbc-ap-close">×</span></div>' +
+        '<div class="lbc-le-body"><div class="lbc-le-hint">' + esc(T('apHint')) + '</div>' +
+        '<textarea class="lbc-textarea" id="lbc-ap-prompt" rows="6" placeholder="' + esc(T('apPlaceholder')) + '"></textarea>' +
+        '<div class="lbc-ap-countrow"><label for="lbc-ap-count">' + esc(T('apCount')) + '</label>' +
+        '<input type="number" min="1" max="' + LBC_PLAN_CAP + '" id="lbc-ap-count" class="lbc-input" placeholder="' + esc(T('apCountAuto')) + '"></div>' +
+        '<div id="lbc-ap-status" class="lbc-le-hint"></div><div id="lbc-ap-list"></div></div>' +
+        '<div class="lbc-le-foot"><span style="flex:1"></span>' +
+        '<button class="menu_button lbc-btn-primary" id="lbc-ap-plan"><i class="fa-solid fa-list-check"></i> ' + esc(T('apPlan')) + '</button>' +
+        '<button class="menu_button lbc-btn-success" id="lbc-ap-write" style="display:none"><i class="fa-solid fa-pen-nib"></i> <span></span></button></div></div>';
+    $('body').append(h);
+    var plan = [];
+    function syncWrite() {
+        var n = $('.lbc-ap-cb:checked').length;
+        $('#lbc-ap-write span').text(T('apWrite').replace('N', n));
+        $('#lbc-ap-write').prop('disabled', !n);
+    }
+    $('#lbc-ap-close, #lbc-ap-overlay').on('click', function () { if (!lbcBusy) $('#lbc-ap-modal, #lbc-ap-overlay').remove(); });
+    $('#lbc-ap-plan').on('click', async function () {
+        if (lbcBusy) return;
+        var req = String($('#lbc-ap-prompt').val() || '').trim();
+        if (!req) { $('#lbc-ap-status').text(T('apEmpty')); return; }
+        lbcBusy = true;
+        var $b = $(this).prop('disabled', true);
+        $('#lbc-ap-status').text(T('apPlanning'));
+        try {
+            plan = await doPlanAdditions(req, $('#lbc-ap-count').val());
+            if (!plan.length) throw new Error(T('apNothing'));
+            var cats = ENTRY_CATEGORIES.concat(lbcData.customCategories || []);
+            var rows = '<datalist id="lbc-ap-cats">' + cats.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist>';
+            plan.forEach(function (it, i) {
+                rows += '<div class="lbc-ap-row"><input type="checkbox" class="lbc-ap-cb" data-i="' + i + '" checked>' +
+                    '<input class="lbc-input lbc-ap-name" data-i="' + i + '" value="' + esc(it.name) + '">' +
+                    '<input class="lbc-input lbc-ap-cat" data-i="' + i + '" list="lbc-ap-cats" value="' + esc(it.category) + '">' +
+                    '<div class="lbc-ap-purpose">' + esc(it.purpose) + '</div></div>';
+            });
+            $('#lbc-ap-list').html(rows);
+            $('#lbc-ap-status').text(T('apReview'));
+            $('#lbc-ap-write').show(); syncWrite();
+        } catch (e) { $('#lbc-ap-status').text(e.message); E('Plan additions:', e); }
+        $b.prop('disabled', false);
+        lbcBusy = false;
+    });
+    $(document).off('change.lbcap').on('change.lbcap', '.lbc-ap-cb', syncWrite);
+    $('#lbc-ap-write').on('click', async function () {
+        if (lbcBusy) return;
+        var req = String($('#lbc-ap-prompt').val() || '').trim();
+        var items = [];
+        $('.lbc-ap-cb:checked').each(function () {
+            var i = $(this).data('i');
+            var name = String($('.lbc-ap-name[data-i="' + i + '"]').val() || '').trim();
+            if (!name) return;
+            items.push({ name: name, category: canonicalizeCategory($('.lbc-ap-cat[data-i="' + i + '"]').val() || 'Supplementary'), purpose: plan[i].purpose });
+        });
+        if (!items.length) return;
+        lbcBusy = true;
+        $('#lbc-ap-write, #lbc-ap-plan').prop('disabled', true);
+        try {
+            var res = await doWritePlanned(req, items, function (done, total) {
+                $('#lbc-ap-status').text(T('apWriting') + ' ' + (done + 1) + '–' + Math.min(done + LBC_WRITE_BATCH, total) + ' / ' + total + '...');
+            });
+            lbcAdoptCategories();
+            $('#lbc-ap-modal, #lbc-ap-overlay').remove();
+            renderBody();
+            showStatus(res.added.length + ' ' + T('apAdded') + (res.failed ? ' (' + res.failed + ' ' + T('apFailed') + ')' : ''), res.failed ? 'info' : 'success');
+        } catch (e) {
+            $('#lbc-ap-status').text(e.message); E('Write planned:', e);
+            $('#lbc-ap-write, #lbc-ap-plan').prop('disabled', false);
+        }
+        lbcBusy = false;
+    });
+}
+
+/* ══════════════════════════════════════
    CONVERT TO STANDARD (<npc> / <lore>)
    ══════════════════════════════════════ */
 
@@ -2883,6 +3069,7 @@ function bindPanelEvents() {
     });
 
     $(document).on('click', '.lbc-convert-btn', doUIConvert);
+    $(document).on('click', '.lbc-addprompt-btn', lbcShowAddPromptModal);
     $(document).on('input', '#lbc-instr', function () { lbcData.instructions = this.value; });
     $(document).on('change', '#lbc-instr-pin', function () { lbcData.instructionsPinned = this.checked; });
 
@@ -3219,6 +3406,7 @@ function renderSimple($b) {
     }
     if (lbcData.entries.length > 0) {
         h += lbcRenderInstructions();
+        h += '<button class="menu_button lbc-addprompt-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;margin-bottom:8px" title="' + esc(T('apHint')) + '"><i class="fa-solid fa-file-pen"></i> ' + esc(T('apTitle')) + '</button>';
         h += renderEntriesStats();
         h += renderEntriesList();
     }
@@ -3316,6 +3504,7 @@ function renderEntries($b) {
         h += renderEntriesStats();
         h += '<button class="menu_button lbc-fill-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('fillHint')) + '"><i class="fa-solid fa-wand-sparkles"></i> ' + esc(T('fillFields')) + '</button>';
         h += '<button class="menu_button lbc-autocat-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('autoCategorizeConfirm')) + '"><i class="fa-solid fa-tags"></i> ' + esc(T('autoCategorize')) + '</button>';
+        h += '<button class="menu_button lbc-addprompt-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('apHint')) + '"><i class="fa-solid fa-file-pen"></i> ' + esc(T('apTitle')) + '</button>';
         h += '<button class="menu_button lbc-convert-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('convertHint')) + '"><i class="fa-solid fa-cubes"></i> ' + esc(T('convert')) + '</button>';
         h += '<button class="menu_button lbc-audit-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('optAuditHint')) + '"><i class="fa-solid fa-stethoscope"></i> ' + esc(T('audit')) + '</button>';
         h += '<button class="menu_button lbc-optimize-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('optOptimizeHint')) + '"><i class="fa-solid fa-bolt"></i> ' + esc(T('optimize')) + '</button>';

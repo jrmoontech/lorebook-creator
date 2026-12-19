@@ -535,6 +535,70 @@ def instructions_pinned(c):
     check(c.page.input_value('#lbc-instr') == INSTR, 'pinned box was cleared')
     c.set_data({'instructions': '', 'instructionsPinned': False})
 
+
+def plan_json(names, cat='Faction'):
+    return json.dumps({'entries': [{'name': n, 'category': cat, 'purpose': 'purpose of ' + n} for n in names]})
+
+def blk(name, ref, typ='Faction'):
+    return '<lore name="%s" type="%s" keys="%s" ref="%d">\n*%s text.*\n</lore>' % (name, typ, name.lower(), ref, name)
+
+def open_add_prompt(c, request, count=''):
+    c.page.click('.lbc-addprompt-btn')
+    c.page.fill('#lbc-ap-prompt', request)
+    if count: c.page.fill('#lbc-ap-count', count)
+    c.page.click('#lbc-ap-plan')
+    c.page.wait_for_selector('#lbc-ap-write', state='visible', timeout=30000)
+
+@scenario
+def add_from_prompt(c):
+    """Plan → review (dup dropped, untick, rename) → two batches; planned names and categories win."""
+    reset()
+    show_entries(c, [LEGACY('Brine Compact', 'Faction', '<lore name="Brine Compact" type="Faction">\n*A guild.*\n</lore>')], mode='advanced')
+    names = ['Brine Compact'] + ['Crew %d' % i for i in range(1, 11)]
+    queue(plan_json(names))
+    open_add_prompt(c, 'Add rival salvage crews tied to the Brine Compact')
+    rows = c.page.locator('.lbc-ap-cb').count()
+    check(rows == 10, 'expected 10 plan rows (duplicate dropped), got %d' % rows)
+    c.page.uncheck('.lbc-ap-cb[data-i="8"]')            # Crew 9
+    c.page.fill('.lbc-ap-name[data-i="0"]', 'Gull Rock')  # Crew 1 renamed
+    b1 = [blk('Gull Rock', 0), blk('Wrong Name', 1, 'Location')] + [blk('Crew %d' % i, i - 1) for i in range(3, 9)]
+    queue('\n'.join(b1), blk('Crew 10', 0))
+    c.page.click('#lbc-ap-write')
+    c.page.wait_for_function('() => !document.querySelector("#lbc-ap-modal")', timeout=60000)
+    es = c.lbc()['entries']; titles = [e['comment'] for e in es]
+    want = ['Gull Rock'] + ['Crew %d' % i for i in range(2, 9)] + ['Crew 10']
+    check(all(t in titles for t in want) and len(es) == 10, 'titles %s' % titles)
+    crew2 = next(e for e in es if e['comment'] == 'Crew 2')
+    check(crew2['category'] == 'Faction' and crew2['content'].startswith('<lore name="Crew 2" type="Faction">'), crew2['content'][:60])
+    reqs = requests()
+    check('as many as the request needs' in reqs[-3]['messages'][1]['content'], 'plan request lacks open count rule')
+    check('Add rival salvage crews' in reqs[-1]['messages'][1]['content'], 'request missing from write call')
+    check('Gull Rock' in reqs[-1]['messages'][1]['content'], 'second batch lacks earlier titles')
+
+@scenario
+def add_from_prompt_count(c):
+    """A number in the count field asks for exactly that many."""
+    reset()
+    show_entries(c, [LEGACY('Brine Compact', 'Faction', 'x')], mode='advanced')
+    queue(plan_json(['A1', 'A2', 'A3']))
+    open_add_prompt(c, 'Three taverns', count='3')
+    check('exactly 3' in requests()[-1]['messages'][1]['content'], 'plan request lacks exact count')
+
+@scenario
+def add_from_prompt_failed_batch(c):
+    """A failed batch is counted; the other batch still lands."""
+    reset()
+    show_entries(c, [LEGACY('Brine Compact', 'Faction', 'x')], mode='advanced')
+    queue(plan_json(['Crew %d' % i for i in range(1, 10)]))
+    open_add_prompt(c, 'Nine crews')
+    queue('__HTTP500__', blk('Crew 9', 0))
+    c.page.click('#lbc-ap-write')
+    c.page.wait_for_function('() => !document.querySelector("#lbc-ap-modal")', timeout=60000)
+    titles = [e['comment'] for e in c.lbc()['entries']]
+    check(titles == ['Brine Compact', 'Crew 9'], 'titles %s' % titles)
+    st = c.page.inner_text('#lbc-status')
+    check('8' in st and 'failed' in st, 'status: %s' % st)
+
 # ---------- runner ----------
 def main(names):
     if names == ['all']: names = list(SCENARIOS)
