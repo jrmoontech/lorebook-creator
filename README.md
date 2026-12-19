@@ -28,7 +28,10 @@ It's the worldbuilding companion to **[Character Creator](https://github.com/vir
 - **📂 Load & edit existing LoreBooks** — import any SillyTavern World Info JSON back into the editor; replace your current work or merge the imported entries into it
 - **🩺 LoreBook Optimizer** — a deterministic audit that finds the mechanical defects that make lorebooks misfire, an **Auto-Fix** for the unambiguous ones, and an optional LLM pass for the judgment calls (see below)
 - **🔀 Merge Workspace** — load two lorebooks side by side, match overlapping entries mechanically *and* semantically, then merge or keep both, pair by pair
-- **✏️ LLM Edit** — describe an edit in plain language (*"rename the cult to Ashen Choir everywhere"*) and review every proposed change in a before/after diff before it lands
+- **✏️ LLM Edit** — describe an edit to one entry in plain language and review the before/after before it lands
+- **📚 Edit whole book** — one plain-language edit (*"rename the cult to Ashen Choir everywhere"*) applied to every entry it affects, reviewed entry by entry
+- **📝 Add from a prompt** — describe what the book needs; LoreBook Creator plans the entries (as many as needed, or exactly the number you give), you review the plan, then it writes them in batches
+- **💬 Instructions box** — a line of your own instructions for the next Expand, add, Improve, Convert or Fill fields; pin it to keep it
 - **📖 Build a lorebook from lore** — select entries you already have and grow a new book out of them: deep-dive, spin-off, or pure restructure
 - **🏷️ Auto-categorize** — let the LLM assign the best category to every entry, cleaning up inconsistent or duplicate categories without rewriting the entries themselves
 - **🪄 Fill fields** — derive the Overview / World / Lore fields from the full text of your entries (or from your idea when there are none). Fills empty fields by default, never touches locked ones, and shows every value for review before applying it.
@@ -195,9 +198,17 @@ Set a target entry count, optionally a name and a focus directive, and click **B
 
 ---
 
+## Steering it in your own words
+
+**Instructions box.** On the Entries and Overview tabs (and in Simple mode once there are entries) there is a small box for instructions. Whatever you type goes with the next **Expand**, per-category add, **Improve**, **Convert** or **Fill fields** — *"make them rival salvage crews tied to existing factions"*, *"keep every line of dialogue"* — and then clears. Tick 📌 to keep it for every following action. Clicks that don't call the model (Audit, export) don't use it up. Instructions never override the format rules.
+
+**Add from a prompt.** Entries tab → **Add from a prompt**. Describe what the book needs and, optionally, how many entries. Leave the number blank for "as many as the request needs" (up to 60). LoreBook Creator first proposes a plan — names, categories and a one-line purpose — and leaves out subjects the book already covers. Untick, rename or re-categorize anything, then **Write**: entries are written 8 at a time, each batch told about the whole plan and what was already written, so they link up. If a batch fails, the others still land and the status says how many to try again.
+
+**Edit whole book.** Entries tab → **Edit whole book**. One plain-language edit for every entry it affects — limited to the category you have filtered to, if any. Put exact names in quotes (*rename "Ashen Cult" to Ashen Choir*) and every entry containing them is included; the model finds the rest from a short list of titles and opening lines. Entries are edited 6 at a time, and you get one review list of the entries that actually changed.
+
 ## LLM Edit
 
-Describe the change in plain language — *"rename the cult to Ashen Choir everywhere"*, *"add that the ritual only works on a new moon"* — and the LLM returns the edited entry. The changed title, keys and content are shown as a before/after diff with a checkbox; uncheck anything you don't want and click **Apply**. Order, position and other settings are never changed by the LLM.
+Describe the change to one entry in plain language — *"rename the cult to Ashen Choir"*, *"add that the ritual only works on a new moon"* — and the LLM returns the edited entry. The changed title, keys and content are shown as a before/after diff with a checkbox; uncheck anything you don't want and click **Apply**. Order, position and other settings are never changed by the LLM.
 
 ---
 
@@ -311,6 +322,7 @@ There is also a **To English** action next to the idea box: write your premise i
 - **Fill fields** replaces Generate All Fields and Reconstruct Fields: reads full entries, fills empty fields by default, reviews before applying. 🎲 ✨ ➕ read the relevant entries.
 - **User role removed** — books are persona-agnostic by design.
 - New Audit checks: `user_specific`, `nonstandard_format`, `over_target`.
+- **Add from a prompt** (plan → review → batched writing), **Edit whole book**, and an **Instructions box** for one-click actions.
 - Translation display now translates only the text inside the tags.
 
 **1.15.0** — everything below landed since 1.4.0.
