@@ -29,6 +29,7 @@ import {
     standardIssues as lbcStandardIssues, deriveSettings as lbcDeriveSettings, targetFor as lbcTargetFor,
 } from './lib/wiring.js';
 import { parseBlocks, wrapForContext, attrText, isStandardContent, mapInnerText, pickBlock, innerOf, buildBlock } from './lib/blocks.js';
+import { quotedPhrases, stripTags } from './lib/text.js';
 import { STYLE_GUIDE_VERSION, DEFAULT_STYLE_GUIDE, DATA_GUIDE, FIELD_GUIDE, buildLoreSystem } from './lib/guides.js';
 
 /* ══════════════════════════════════════
@@ -283,6 +284,15 @@ var UI = {
     fillNothing: 'Every unlocked field is already filled. Tick "Also replace filled fields" to refresh them.',
     fillNoChanges: 'Nothing new to fill in.',
     fillDone: 'field(s) filled.',
+    beTitle: 'Edit whole book',
+    beAll: 'all entries',
+    beHint: 'One plain-language edit applied to every entry it affects (only the category you have filtered to, if any). Put exact names in quotes to make sure every entry mentioning them is included. You review every change before it lands.',
+    beFinding: 'Finding the entries this affects...',
+    beEditing: 'Editing',
+    beNone: 'No entries need this change.',
+    beReview: 'Review the changes. Uncheck any you want to skip, then Apply.',
+    beFailed: 'entries could not be edited (the request failed); run it again for those.',
+    beDone: 'entries edited.',
     apTitle: 'Add from a prompt',
     apHint: 'Describe what the book needs. LoreBook Creator plans the entries for you to review, then writes them in batches.',
     apPlaceholder: 'e.g. "Add the rival salvage crews: each tied to an existing faction, with a captain and a home dock."',
@@ -531,6 +541,20 @@ var PROMPTS = {
         '{{WRITTEN}}' +
         'WORLD:\n{{WORLD_PARAMS}}\n\n' +
         '{{EXISTING_ENTRIES_BLOCK}}',
+
+    bookEditSelect:
+        'TASK: The user wants to make the edit below across a lorebook. From the list, pick every entry the edit would change, ' +
+        'including entries that mention an affected subject only in passing.\n\n' +
+        'EDIT:\n{{INSTRUCTION}}\n\n' +
+        'ENTRIES (ref | category | title | keys | opening text):\n{{LIST}}\n\n' +
+        'Reply with JSON only: {"refs":[0,3]}',
+
+    bookEditApply:
+        'TASK: Apply the user\'s edit to each source entry below. Reply with one block for each entry you changed, carrying its ref="N"; ' +
+        'leave out entries the edit does not change. Change ONLY what the edit asks for and keep everything else word for word, ' +
+        'including any {{user}} or {{char}} macros already in the text.\n\n' +
+        'EDIT:\n{{INSTRUCTION}}\n\n' +
+        'SOURCES:\n{{SOURCES}}',
 
     generateSingleEntry:
         'TASK: Write ONE new entry of type "{{ENTRY_TYPE}}" that fits this world. It must be a new subject, not one of the existing entries.\n' +
@@ -2562,6 +2586,146 @@ function lbcShowAddPromptModal() {
 }
 
 /* ══════════════════════════════════════
+   EDIT WHOLE BOOK: select → edit in batches → review
+   ══════════════════════════════════════ */
+
+var LBC_BOOKEDIT_BATCH = 6;
+
+function lbcBookEditScope() {
+    var out = [];
+    lbcData.entries.forEach(function (e, i) {
+        if (lbcData.categoryFilter === 'all' || e.category === lbcData.categoryFilter) out.push(i);
+    });
+    return out;
+}
+
+async function doBookEditSelect(instruction, scope) {
+    if (!lbcHasLLM()) throw new Error(T('noLLM'));
+    var picked = {};
+    /* Entries containing a phrase the user quoted are always included. */
+    var phrases = quotedPhrases(instruction).map(function (p) { return p.toLowerCase(); });
+    scope.forEach(function (i) {
+        var e = lbcData.entries[i];
+        var hay = ((e._origComment || e.comment || '') + '\n' + (e._origContent || e.content || '')).toLowerCase();
+        if (phrases.some(function (p) { return hay.indexOf(p) !== -1; })) picked[i] = 1;
+    });
+    var line = function (i, withSnippet) {
+        var e = lbcData.entries[i];
+        return i + ' | ' + (e.category || '?') + ' | ' + (e._origComment || e.comment || 'Untitled') + ' | ' + (e.key || []).join(', ') +
+            (withSnippet ? ' | ' + stripTags(e._origContent || e.content || '').slice(0, 150) : '');
+    };
+    var list = scope.map(function (i) { return line(i, true); }).join('\n');
+    if (lbcEstTokens(list) > lbcPromptBudget(20000, DATA_GUIDE)) list = scope.map(function (i) { return line(i, false); }).join('\n');
+    var raw = await lbcGen({ system: DATA_GUIDE, prompt: lbcFill(PROMPTS.bookEditSelect, { INSTRUCTION: instruction, LIST: list }) });
+    var data = parseJSON(raw);
+    var refs = data && Array.isArray(data.refs) ? data.refs : (Array.isArray(data) ? data : []);
+    refs.forEach(function (r) { r = parseInt(r, 10); if (scope.indexOf(r) !== -1) picked[r] = 1; });
+    return Object.keys(picked).map(Number).sort(function (a, b) { return a - b; });
+}
+
+async function doBookEditApply(instruction, idxs, onProgress) {
+    var results = [], failed = 0, lastError = null;
+    for (var c = 0; c < idxs.length; c += LBC_BOOKEDIT_BATCH) {
+        var part = idxs.slice(c, c + LBC_BOOKEDIT_BATCH).map(function (i) { return lbcData.entries[i]; });
+        if (onProgress) onProgress(c, idxs.length);
+        var sources = part.map(function (e, n) {
+            return '<source ref="' + n + '" category="' + attrText(e.category || 'Supplementary') + '" keys="' + attrText((e.key || []).join(', ')) +
+                '" secondary="' + attrText((e.keysecondary || []).join(', ')) + '">\n' + lbcContextOf(e) + '\n</source>';
+        }).join('\n');
+        try {
+            var raw = await lbcGen({ system: lbcLoreSystem(), prompt: lbcFill(PROMPTS.bookEditApply, { INSTRUCTION: instruction, SOURCES: sources }) });
+            var got = {};
+            parseBlocks(raw).blocks.forEach(function (b) {
+                if (b.ref === null || b.ref === undefined || b.ref < 0 || b.ref >= part.length || got[b.ref]) return;
+                got[b.ref] = 1;
+                var e = part[b.ref];
+                var f = lbcBlockFields(b, e);
+                var cur = { comment: e._origComment || e.comment || '', content: e._origContent || e.content || '', key: e.key || [], keysecondary: e.keysecondary || [] };
+                var changes = {};
+                Object.keys(f).forEach(function (k) {
+                    var same = Array.isArray(f[k]) ? JSON.stringify(f[k]) === JSON.stringify(cur[k]) : String(f[k]).trim() === String(cur[k]).trim();
+                    if (!same) changes[k] = f[k];
+                });
+                if (Object.keys(changes).length) results.push({ entry: e, before: cur, changes: changes });
+            });
+        } catch (err) { lastError = err; failed += part.length; E('Edit whole book batch:', err); }
+    }
+    if (!results.length && lastError) throw lastError;
+    return { results: results, failed: failed };
+}
+
+function lbcShowBookEditModal() {
+    $('#lbc-be-modal, #lbc-be-overlay').remove();
+    var scopeName = lbcData.categoryFilter === 'all' ? T('beAll') : lbcData.categoryFilter;
+    var h = '<div id="lbc-be-overlay"></div><div id="lbc-be-modal">' +
+        '<div class="lbc-le-head"><span>📚 ' + esc(T('beTitle')) + ' — ' + esc(scopeName) + '</span><span class="lbc-le-x" id="lbc-be-close">×</span></div>' +
+        '<div class="lbc-le-body"><div class="lbc-le-hint">' + esc(T('beHint')) + '</div>' +
+        '<textarea class="lbc-textarea" id="lbc-be-instr" rows="4" placeholder="' + esc(T('llmEditPlaceholder')) + '"></textarea>' +
+        '<div id="lbc-be-status" class="lbc-le-hint"></div><div id="lbc-be-list"></div></div>' +
+        '<div class="lbc-le-foot"><span style="flex:1"></span>' +
+        '<button class="menu_button lbc-btn-primary" id="lbc-be-run"><i class="fa-solid fa-wand-magic-sparkles"></i> ' + esc(T('llmEditRun')) + '</button>' +
+        '<button class="menu_button lbc-btn-success" id="lbc-be-apply" style="display:none"><i class="fa-solid fa-check"></i> ' + esc(T('llmEditApply')) + '</button></div></div>';
+    $('body').append(h);
+    var res = null;
+    $('#lbc-be-close, #lbc-be-overlay').on('click', function () { if (!lbcBusy) $('#lbc-be-modal, #lbc-be-overlay').remove(); });
+    $('#lbc-be-run').on('click', async function () {
+        if (lbcBusy) return;
+        var instr = String($('#lbc-be-instr').val() || '').trim();
+        if (!instr) { $('#lbc-be-status').text(T('llmEditInstrEmpty')); return; }
+        lbcBusy = true;
+        var $b = $(this).prop('disabled', true);
+        try {
+            $('#lbc-be-status').text(T('beFinding'));
+            var idxs = await doBookEditSelect(instr, lbcBookEditScope());
+            if (!idxs.length) {
+                lbcBusy = false;
+                $('#lbc-be-modal, #lbc-be-overlay').remove();
+                showStatus(T('beNone'), 'info');
+                return;
+            }
+            res = await doBookEditApply(instr, idxs, function (done, total) {
+                $('#lbc-be-status').text(T('beEditing') + ' ' + (done + 1) + '–' + Math.min(done + LBC_BOOKEDIT_BATCH, total) + ' / ' + total + '...');
+            });
+            if (!res.results.length) {
+                lbcBusy = false;
+                $('#lbc-be-modal, #lbc-be-overlay').remove();
+                showStatus(T('beNone'), 'info');
+                return;
+            }
+            var lh = '';
+            res.results.forEach(function (r, ri) {
+                lh += '<div class="lbc-le-diff"><label class="lbc-le-diff-head"><input type="checkbox" class="lbc-be-cb" data-r="' + ri + '" checked> <strong>' + esc(r.before.comment) + '</strong></label>';
+                Object.keys(r.changes).forEach(function (k) {
+                    lh += '<div class="lbc-le-old"><span>' + esc(k) + ' · ' + esc(T('llmEditBefore')) + '</span>' + esc(lbcEditPreview(r.before[k])) + '</div>' +
+                        '<div class="lbc-le-new"><span>' + esc(k) + ' · ' + esc(T('llmEditAfter')) + '</span>' + esc(lbcEditPreview(r.changes[k])) + '</div>';
+                });
+                lh += '</div>';
+            });
+            $('#lbc-be-list').html(lh);
+            $('#lbc-be-status').text(T('beReview') + (res.failed ? ' ' + res.failed + ' ' + T('beFailed') : ''));
+            $b.hide(); $('#lbc-be-apply').show();
+        } catch (e) { $('#lbc-be-status').text(e.message); E('Edit whole book:', e); }
+        $b.prop('disabled', false);
+        lbcBusy = false;
+    });
+    $('#lbc-be-apply').on('click', async function () {
+        if (!res) return;
+        var n = 0;
+        var picked = $('.lbc-be-cb:checked').map(function () { return parseInt($(this).data('r'), 10); }).get();
+        for (var i = 0; i < picked.length; i++) {
+            var r = res.results[picked[i]];
+            if (!r || lbcData.entries.indexOf(r.entry) === -1) continue;
+            lbcApplyFields(r.entry, r.changes);
+            await translateEntryIfNeeded(r.entry);
+            n++;
+        }
+        $('#lbc-be-modal, #lbc-be-overlay').remove();
+        renderBody();
+        showStatus(n + ' ' + T('beDone'), 'success');
+    });
+}
+
+/* ══════════════════════════════════════
    CONVERT TO STANDARD (<npc> / <lore>)
    ══════════════════════════════════════ */
 
@@ -3070,6 +3234,7 @@ function bindPanelEvents() {
 
     $(document).on('click', '.lbc-convert-btn', doUIConvert);
     $(document).on('click', '.lbc-addprompt-btn', lbcShowAddPromptModal);
+    $(document).on('click', '.lbc-bookedit-btn', lbcShowBookEditModal);
     $(document).on('input', '#lbc-instr', function () { lbcData.instructions = this.value; });
     $(document).on('change', '#lbc-instr-pin', function () { lbcData.instructionsPinned = this.checked; });
 
@@ -3505,6 +3670,7 @@ function renderEntries($b) {
         h += '<button class="menu_button lbc-fill-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('fillHint')) + '"><i class="fa-solid fa-wand-sparkles"></i> ' + esc(T('fillFields')) + '</button>';
         h += '<button class="menu_button lbc-autocat-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('autoCategorizeConfirm')) + '"><i class="fa-solid fa-tags"></i> ' + esc(T('autoCategorize')) + '</button>';
         h += '<button class="menu_button lbc-addprompt-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('apHint')) + '"><i class="fa-solid fa-file-pen"></i> ' + esc(T('apTitle')) + '</button>';
+        h += '<button class="menu_button lbc-bookedit-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('beHint')) + '"><i class="fa-solid fa-pen-ruler"></i> ' + esc(T('beTitle')) + '</button>';
         h += '<button class="menu_button lbc-convert-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('convertHint')) + '"><i class="fa-solid fa-cubes"></i> ' + esc(T('convert')) + '</button>';
         h += '<button class="menu_button lbc-audit-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('optAuditHint')) + '"><i class="fa-solid fa-stethoscope"></i> ' + esc(T('audit')) + '</button>';
         h += '<button class="menu_button lbc-optimize-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('optOptimizeHint')) + '"><i class="fa-solid fa-bolt"></i> ' + esc(T('optimize')) + '</button>';

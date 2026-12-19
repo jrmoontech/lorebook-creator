@@ -599,6 +599,53 @@ def add_from_prompt_failed_batch(c):
     st = c.page.inner_text('#lbc-status')
     check('8' in st and 'failed' in st, 'status: %s' % st)
 
+
+def L(name, typ, inner):
+    return '<lore name="%s" type="%s">\n%s\n</lore>' % (name, typ, inner)
+
+def run_book_edit(c, instruction):
+    c.page.click('.lbc-bookedit-btn')
+    c.page.fill('#lbc-be-instr', instruction)
+    c.page.click('#lbc-be-run')
+
+@scenario
+def book_edit(c):
+    """Quoted phrase + model picks → batched edit → only real changes reviewed → apply."""
+    reset()
+    temple = L('Ashen Temple', 'Location', '*A temple of ash.*')
+    pier = L('Old Pier', 'Location', '*A pier.* ' + ('Planks and rope. ' * 25) + 'The Ashen Cult meets here.')
+    salt = L('Salt Market', 'Location', '*Stalls.* ' + ('Fish and salt. ' * 20) + 'SALTFULLTAIL')
+    show_entries(c, [LEGACY('Ashen Temple', 'Location', temple), LEGACY('Brine Compact', 'Faction', L('Brine Compact', 'Faction', '*A guild.*')),
+                     LEGACY('Old Pier', 'Location', pier), LEGACY('Salt Market', 'Location', salt)], mode='advanced')
+    queue(json.dumps({'refs': [0]}),
+          temple.replace('<lore name="Ashen Temple" type="Location">', '<lore name="Ashen Temple" type="Location" ref="0">') + '\n' +
+          pier.replace('Ashen Cult', 'Ashen Choir').replace('<lore name="Old Pier" type="Location">', '<lore name="Old Pier" type="Location" ref="1">'))
+    run_book_edit(c, 'rename "Ashen Cult" to Ashen Choir')
+    c.page.wait_for_selector('#lbc-be-apply', state='visible', timeout=60000)
+    reqs = requests()
+    sel = reqs[-2]['messages'][1]['content']; app = reqs[-1]['messages'][1]['content']
+    check('Salt Market' in sel and 'SALTFULLTAIL' not in sel, 'select list should hold titles and short snippets only')
+    check('Ashen Temple' in app and 'Old Pier' in app and 'Brine Compact' not in app and 'Salt Market' not in app, 'wrong entries sent for editing')
+    check(c.page.locator('.lbc-be-cb').count() == 1, 'unchanged entry listed for review')
+    check(c.lbc()['entries'][2]['content'] == pier, 'applied before review')
+    c.page.click('#lbc-be-apply')
+    es = c.lbc()['entries']
+    check('Ashen Choir' in es[2]['content'] and es[2]['order'] == 777, 'edit not applied: %s' % es[2]['content'][-40:])
+    check(es[0]['content'] == temple, 'unchanged entry was rewritten')
+
+@scenario
+def book_edit_scope(c):
+    """With a category filter, only that category is considered."""
+    reset()
+    show_entries(c, [LEGACY('Mara Quill', 'Character', '<npc name="Mara Quill">\n*x*\n</npc>'),
+                     LEGACY('Ashfall Docks', 'Location', L('Ashfall Docks', 'Location', '*y*'))], mode='advanced')
+    c.page.click('.lbc-cat-chip[data-cat="Character"]')
+    queue(json.dumps({'refs': []}))
+    run_book_edit(c, 'give everyone a nickname')
+    c.wait_status('info')
+    sel = requests()[-1]['messages'][1]['content']
+    check('Mara Quill' in sel and 'Ashfall Docks' not in sel, 'scope ignored the category filter')
+
 # ---------- runner ----------
 def main(names):
     if names == ['all']: names = list(SCENARIOS)
