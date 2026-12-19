@@ -593,11 +593,16 @@ def add_from_prompt_failed_batch(c):
     open_add_prompt(c, 'Nine crews')
     queue('__HTTP500__', blk('Crew 9', 0))
     c.page.click('#lbc-ap-write')
-    c.page.wait_for_function('() => !document.querySelector("#lbc-ap-modal")', timeout=60000)
+    c.page.wait_for_function("() => /failed/.test(document.querySelector('#lbc-ap-status').textContent)", timeout=60000)
     titles = [e['comment'] for e in c.lbc()['entries']]
     check(titles == ['Brine Compact', 'Crew 9'], 'titles %s' % titles)
-    st = c.page.inner_text('#lbc-status')
-    check('8' in st and 'failed' in st, 'status: %s' % st)
+    st = c.page.inner_text('#lbc-ap-status')
+    check('8' in st, 'status: %s' % st)
+    check(c.page.locator('.lbc-ap-cb:checked').count() == 8, 'unwritten rows should stay ticked for a retry')
+    queue('\n'.join(blk('Crew %d' % i, i - 1) for i in range(1, 9)))
+    c.page.click('#lbc-ap-write')
+    c.page.wait_for_function('() => !document.querySelector("#lbc-ap-modal")', timeout=60000)
+    check(len(c.lbc()['entries']) == 10, 'retry did not add the rest')
 
 
 def L(name, typ, inner):
@@ -642,9 +647,83 @@ def book_edit_scope(c):
     c.page.click('.lbc-cat-chip[data-cat="Character"]')
     queue(json.dumps({'refs': []}))
     run_book_edit(c, 'give everyone a nickname')
-    c.wait_status('info')
+    c.page.wait_for_function("() => !document.querySelector('#lbc-be-modal')", timeout=60000)
     sel = requests()[-1]['messages'][1]['content']
     check('Mara Quill' in sel and 'Ashfall Docks' not in sel, 'scope ignored the category filter')
+
+
+@scenario
+def book_edit_legacy_echo(c):
+    """A legacy entry echoed back unchanged is not offered as a change."""
+    reset()
+    text = 'Old Pier is where the Ashen Cult meets.'
+    show_entries(c, [LEGACY('Old Pier', 'Location', text)], mode='advanced')
+    queue(json.dumps({'refs': []}), '<lore name="Old Pier" type="Location" ref="0">\n' + text + '\n</lore>')
+    run_book_edit(c, 'fix any typos in "Ashen Cult" entries')
+    c.page.wait_for_function("() => !document.querySelector('#lbc-be-modal') || (document.querySelector('#lbc-be-apply') && document.querySelector('#lbc-be-apply').style.display !== 'none')", timeout=60000)
+    check(c.page.locator('.lbc-be-cb').count() == 0, 'unchanged legacy entry offered as a change')
+    check(not c.page.is_visible('#lbc-be-modal'), 'window should close with nothing to change')
+
+@scenario
+def book_edit_truncated(c):
+    """A cut-off reply counts the missing entries as failed instead of 'unchanged'."""
+    reset()
+    a = L('Ashen Temple', 'Location', '*The Ashen Cult prays here.*')
+    b = L('Old Pier', 'Location', '*The Ashen Cult meets here.*')
+    show_entries(c, [LEGACY('Ashen Temple', 'Location', a), LEGACY('Old Pier', 'Location', b)], mode='advanced')
+    queue(json.dumps({'refs': []}),
+          a.replace('Cult', 'Choir').replace('type="Location">', 'type="Location" ref="0">', 1) + '\n<lore name="Old Pier" type="Location" ref="1">\n*The Ashen Ch')
+    run_book_edit(c, 'rename "Ashen Cult" to Ashen Choir')
+    c.page.wait_for_selector('#lbc-be-apply', state='visible', timeout=60000)
+    check(c.page.locator('.lbc-be-cb').count() == 1, 'expected one reviewed change')
+    st = c.page.inner_text('#lbc-be-status')
+    check('1' in st and 'could not' in st, 'missing entry not reported: %s' % st)
+
+@scenario
+def attribute_injection(c):
+    """Model- or book-supplied names can't break out of HTML attributes."""
+    reset()
+    evil_cat = 'Bad" data-pwn2="1'
+    show_entries(c, [dict(LEGACY('Brine Compact', 'Faction', 'x'), category=evil_cat)], mode='advanced')
+    check(c.js('() => document.querySelector("[data-pwn2]") === null'), 'category chip attribute injection')
+    evil = 'Evil" data-pwn="1'
+    queue(json.dumps({'entries': [{'name': evil, 'category': 'Faction', 'purpose': 'p'}]}))
+    open_add_prompt(c, 'one entry')
+    check(c.js('() => document.querySelector("[data-pwn]") === null'), 'plan row attribute injection')
+    check(c.page.input_value('.lbc-ap-name[data-i="0"]') == evil, 'name not shown intact')
+
+@scenario
+def book_edit_chunked_select(c):
+    """A long book is offered to the selection step in pieces that fit the context."""
+    reset()
+    ents = [LEGACY('Entry %03d with a fairly long descriptive title' % i, 'Location', L('E%d' % i, 'Location', '*x*')) for i in range(260)]
+    show_entries(c, ents, mode='advanced')
+    old = c.js('() => SillyTavern.getContext().chatCompletionSettings.openai_max_context')
+    c.js('() => { SillyTavern.getContext().chatCompletionSettings.openai_max_context = 8192; }')
+    try:
+        queue(json.dumps({'refs': [0]}), json.dumps({'refs': [259]}), json.dumps({'refs': []}), json.dumps({'refs': []}), 'nothing')
+        run_book_edit(c, 'rename every harbor')
+        c.page.wait_for_function("() => !document.querySelector('#lbc-be-modal') || document.querySelector('#lbc-be-apply').style.display !== 'none'", timeout=90000)
+        reqs = requests()
+        sel = [r for r in reqs if 'data assistant' in r['messages'][0]['content']]
+        check(len(sel) >= 2, 'select step not split (%d calls)' % len(sel))
+        app = [r for r in reqs if 'REPLY FORMAT' in r['messages'][0]['content']]
+        check(app and 'Entry 000' in app[-1]['messages'][1]['content'] and 'Entry 259' in app[-1]['messages'][1]['content'], 'refs from both pieces not merged')
+    finally:
+        c.js('v => { SillyTavern.getContext().chatCompletionSettings.openai_max_context = v; }', old)
+
+@scenario
+def instructions_indicator(c):
+    """Active instructions are visible wherever an action could use them."""
+    reset()
+    show_entries(c, [LEGACY('Salt Market', 'Location', 'x')], mode='advanced')
+    c.page.fill('#lbc-instr', INSTR)
+    c.page.click('.lbc-tab[data-tab="world"]')
+    check(c.page.is_visible('#lbc-instr-active') and INSTR[:12] in c.page.inner_text('#lbc-instr-active'), 'no indicator on World tab')
+    c.page.click('.lbc-tab[data-tab="entries"]')
+    c.page.click('.lbc-entry-edit[data-idx="0"]')
+    check(c.page.is_visible('#lbc-instr-active'), 'no indicator in the entry editor')
+    c.set_data({'instructions': ''})
 
 # ---------- runner ----------
 def main(names):

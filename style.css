@@ -960,3 +960,6 @@
 .lbc-ap-countrow input { max-width: 160px; }
 .lbc-ap-row { display: grid; grid-template-columns: auto 1fr 170px; gap: 6px; align-items: center; margin-bottom: 6px; }
 .lbc-ap-purpose { grid-column: 2 / 4; font-size: 11px; opacity: .6; margin-top: -2px; }
+
+.lbc-instr-active { font-size: 11px; opacity: .75; padding: 4px 16px; border-top: 1px dashed rgba(180, 130, 255, .25); }
+.lbc-instr-active em { opacity: .9; }
