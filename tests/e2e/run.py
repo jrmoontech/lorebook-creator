@@ -496,6 +496,45 @@ def expand_character_filter_retags(c):
     e = next(x for x in c.lbc()['entries'] if x['comment'] == 'Tobin Vale')
     check(e['category'] == 'Character' and e['content'].startswith('<npc name="Tobin Vale">') and e['content'].endswith('</npc>'), e['content'][:60])
 
+
+INSTR = 'Make them all smugglers'
+LORE1 = '<lore name="Gull Rock" type="Location" keys="gull rock">\n*A rock.*\n</lore>'
+
+def do_expand(c):
+    c.page.click('#lbc-f-expand')
+    c.page.wait_for_function('() => !document.querySelector("#lbc-f-expand").disabled', timeout=30000)
+
+@scenario
+def instructions_once(c):
+    """Instructions go with the next LLM action only; non-LLM clicks don't use them up."""
+    reset()
+    show_entries(c, [LEGACY('Brine Compact', 'Faction', '<lore name="Brine Compact" type="Faction">\n*A guild.*\n</lore>')], mode='advanced')
+    c.page.fill('#lbc-instr', INSTR)
+    c.page.click('.lbc-audit-btn')
+    c.js("() => $('#lbc-opt-modal, #lbc-opt-overlay').remove()")
+    check(c.lbc().get('instructions') == INSTR, 'Audit used up the instructions')
+    queue(LORE1); do_expand(c)
+    user = requests()[-1]['messages'][1]['content']
+    check('USER INSTRUCTIONS' in user and INSTR in user, 'instructions not sent')
+    check(c.page.input_value('#lbc-instr') == '' and not c.lbc().get('instructions'), 'box not cleared')
+    queue(LORE1.replace('Gull Rock', 'Salt Spit').replace('gull rock', 'salt spit')); do_expand(c)
+    check(INSTR not in requests()[-1]['messages'][1]['content'], 'instructions sent twice')
+
+@scenario
+def instructions_pinned(c):
+    """Pinned instructions stay for every following action."""
+    reset()
+    show_entries(c, [LEGACY('Salt Market', 'Location', 'Old text.')], mode='advanced')
+    c.page.fill('#lbc-instr', INSTR)
+    c.page.check('#lbc-instr-pin')
+    queue('<lore name="Salt Market" type="Location" keys="salt market">\n*Better.*\n</lore>')
+    c.page.click('.lbc-entry-enhance[data-idx="0"]'); c.wait_status('success')
+    check(INSTR in requests()[-1]['messages'][1]['content'], 'Improve lacks pinned instructions')
+    queue(LORE1); do_expand(c)
+    check(INSTR in requests()[-1]['messages'][1]['content'], 'Expand lacks pinned instructions')
+    check(c.page.input_value('#lbc-instr') == INSTR, 'pinned box was cleared')
+    c.set_data({'instructions': '', 'instructionsPinned': False})
+
 # ---------- runner ----------
 def main(names):
     if names == ['all']: names = list(SCENARIOS)

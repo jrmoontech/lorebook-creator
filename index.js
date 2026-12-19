@@ -283,6 +283,8 @@ var UI = {
     fillNothing: 'Every unlocked field is already filled. Tick "Also replace filled fields" to refresh them.',
     fillNoChanges: 'Nothing new to fill in.',
     fillDone: 'field(s) filled.',
+    instrPlaceholder: 'Instructions for the next action (Expand, add, Improve ✨, Convert, Fill fields): e.g. "make them rival salvage crews tied to existing factions"',
+    instrPinHint: 'Pin: keep these instructions for every following action instead of clearing them after one.',
     fillTrimmed: 'entries were left out to fit your context size.',
     noNewEntry: 'The reply only repeated the entries it was given.',
     improveUnchanged: 'This entry already fits the standard; nothing changed.',
@@ -851,6 +853,23 @@ function lbcParseReply(raw) {
 
 function lbcTakeParseNote() { var n = lbcLastParseNote; lbcLastParseNote = ''; return n; }
 
+/* ── Instructions box: the user's words for the next one-click action ── */
+function lbcRenderInstructions() {
+    return '<div class="lbc-instr-wrap">' +
+        '<textarea class="lbc-textarea" id="lbc-instr" rows="2" placeholder="' + esc(T('instrPlaceholder')) + '">' + esc(lbcData.instructions || '') + '</textarea>' +
+        '<label class="checkbox_label lbc-instr-pin" title="' + esc(T('instrPinHint')) + '"><input type="checkbox" id="lbc-instr-pin"' + (lbcData.instructionsPinned ? ' checked' : '') + '> 📌</label>' +
+        '</div>';
+}
+
+/* Appended to the prompt of the next Expand / add / Improve / Convert / Fill fields,
+   then cleared unless pinned. */
+function lbcTakeInstructions() {
+    var t = String(lbcData.instructions || '').trim();
+    if (!t) return '';
+    if (!lbcData.instructionsPinned) { lbcData.instructions = ''; $('#lbc-instr').val(''); }
+    return '\n\nUSER INSTRUCTIONS (follow these; the format rules still apply):\n' + t;
+}
+
 /* Blocks → entries. The model supplied name, category, keys and content; the
    extension sets order / position / constant / recursion flags (lib/wiring.js),
    continuing the order ladder of `base` (the entries they join). */
@@ -1320,7 +1339,7 @@ async function doGenerateSingleEntry(category, hint) {
         .replace('{{WORLD_PARAMS}}', gatherWorldParams())
         .replace(/\{\{ENTRY_TYPE\}\}/g, category)
         .replace('{{SPECIFIC_HINT}}', hint ? ('Request: ' + hint) : '')
-        .replace('{{EXISTING_ENTRIES_BLOCK}}', getExistingEntriesBlock());
+        .replace('{{EXISTING_ENTRIES_BLOCK}}', getExistingEntriesBlock()) + lbcTakeInstructions();
 
     var raw = await lbcGen({ system: lbcLoreSystem(), prompt: prompt });
     var parsed = lbcParseReply(raw);
@@ -1565,7 +1584,7 @@ async function doImproveEntry(idx) {
     var parents = (lbcData.editingEntryIdx === idx) ? edParentIdxs() : [];
     var parentsBlock = parents.length ? '\nPARENT ENTRIES (canon: stay consistent, never contradict):\n' + buildParentsBlock(parents) + '\n' : '';
 
-    var raw = await lbcGen({ system: lbcLoreSystem(lbcLayoutOf(entry)), prompt: lbcEntryPrompt(PROMPTS.improveEntry, entry, parentsBlock) });
+    var raw = await lbcGen({ system: lbcLoreSystem(lbcLayoutOf(entry)), prompt: lbcEntryPrompt(PROMPTS.improveEntry, entry, parentsBlock) + lbcTakeInstructions() });
     var parsed = lbcParseReply(raw);
     var title = entry._origComment || entry.comment;
     var b = pickBlock(parsed.blocks, { name: title, exclude: [lbcContextOf(entry)].concat(parents.map(function (i) { return lbcContextOf(lbcData.entries[i]); })) });
@@ -1595,6 +1614,7 @@ async function doExpandEntries(count) {
             .replace('{{COUNT}}', String(count));
     }
 
+    promptStr += lbcTakeInstructions();
     var raw = await lbcGen({ system: lbcLoreSystem(), prompt: promptStr });
     var parsed = lbcParseReply(raw);
     if (lbcData.mode === 'advanced' && lbcData.activeTab === 'entries' && lbcData.categoryFilter !== 'all') {
@@ -2288,7 +2308,7 @@ async function doFillFields(opts) {
         .replace('{{KNOWN_BLOCK}}', known.length ? 'KNOWN FIELDS (keep consistent with them):\n' + known.join('\n') + '\n\n' : '')
         .replace('{{FIELD_LIST}}', targets.map(function (f) { return '- "' + f[0] + '": ' + f[1]; }).join('\n'));
 
-    var raw = await lbcGen({ system: DATA_GUIDE, prompt: prompt });
+    var raw = await lbcGen({ system: DATA_GUIDE, prompt: prompt + lbcTakeInstructions() });
     var data = parseJSON(raw);
     if (!data) throw new Error('Failed to parse the field values.');
 
@@ -2363,6 +2383,7 @@ async function doConvertEntries(idxs, batch) {
     if (!lbcHasLLM()) throw new Error(T('noLLM'));
     batch = batch || 6;
     var results = [], failed = 0, lastError = null;
+    var extra = lbcTakeInstructions();   // one action, every batch
     for (var c = 0; c < idxs.length; c += batch) {
         /* Hold the entry objects, not their positions: the list may change while this runs. */
         var part = idxs.slice(c, c + batch).map(function (i) { return lbcData.entries[i]; });
@@ -2373,7 +2394,7 @@ async function doConvertEntries(idxs, batch) {
         }).join('\n');
         var got = {};
         try {
-            var raw = await lbcGen({ system: lbcLoreSystem(), prompt: PROMPTS.convertEntries.replace('{{SOURCES}}', function () { return sources; }) });
+            var raw = await lbcGen({ system: lbcLoreSystem(), prompt: PROMPTS.convertEntries.replace('{{SOURCES}}', function () { return sources; }) + extra });
             parseBlocks(raw).blocks.forEach(function (b, bi) {
                 var r = (b.ref === null || b.ref === undefined) ? bi : b.ref;
                 if (r < 0 || r >= part.length || got[r]) return;
@@ -2862,6 +2883,8 @@ function bindPanelEvents() {
     });
 
     $(document).on('click', '.lbc-convert-btn', doUIConvert);
+    $(document).on('input', '#lbc-instr', function () { lbcData.instructions = this.value; });
+    $(document).on('change', '#lbc-instr-pin', function () { lbcData.instructionsPinned = this.checked; });
 
     $(document).on('change', '#lbc-ed-layout', function () {
         var e = lbcData.entries[lbcData.editingEntryIdx]; if (!e) return;
@@ -3195,6 +3218,7 @@ function renderSimple($b) {
             '<button class="menu_button lbc-btn-danger lbc-clear-template" style="font-size:10px!important;padding:2px 8px!important;margin-left:8px"><i class="fa-solid fa-trash"></i> ' + esc(T('clearTemplate')) + '</button></div>';
     }
     if (lbcData.entries.length > 0) {
+        h += lbcRenderInstructions();
         h += renderEntriesStats();
         h += renderEntriesList();
     }
@@ -3210,6 +3234,7 @@ function renderOverview($b) {
         '<button class="menu_button lbc-btn-primary lbc-fill-btn" id="lbc-fill-fields" style="flex:1;font-size:12px!important;padding:6px!important;border-radius:8px!important" title="' + esc(T('fillHint')) + '">' +
         '<i class="fa-solid fa-wand-magic-sparkles"></i> ' + esc(T('fillFields')) + '</button>' +
         '<label class="checkbox_label" style="font-size:11px;white-space:nowrap"><input type="checkbox" id="lbc-fill-overwrite"' + (lbcData.fillOverwrite ? ' checked' : '') + '> ' + esc(T('fillOverwrite')) + '</label></div>';
+    h += lbcRenderInstructions();
 
     h += '<div class="lbc-section-title">🌍 ' + esc(T('worldIdentity')) + '</div>';
     h += fld('worldName', T('worldName'));
@@ -3286,6 +3311,7 @@ function renderEntries($b) {
         h += '<i class="fa-solid fa-book-open" style="font-size:48px;display:block;margin-bottom:12px"></i>';
         h += '<p>' + esc(T('noEntries')) + '</p></div>';
     } else {
+        h += lbcRenderInstructions();
         h += '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">';
         h += renderEntriesStats();
         h += '<button class="menu_button lbc-fill-btn" style="font-size:11px!important;padding:5px 12px!important;border-radius:7px!important;white-space:nowrap" title="' + esc(T('fillHint')) + '"><i class="fa-solid fa-wand-sparkles"></i> ' + esc(T('fillFields')) + '</button>';

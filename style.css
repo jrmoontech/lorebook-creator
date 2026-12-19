@@ -949,3 +949,8 @@
     overflow: hidden;
 }
 #lbc-cv-modal .lbc-le-old, #lbc-cv-modal .lbc-le-new { white-space: pre-wrap; max-height: 220px; overflow-y: auto; }
+
+/* Instructions box */
+.lbc-instr-wrap { display: flex; gap: 6px; align-items: flex-start; margin: 4px 0 10px; }
+.lbc-instr-wrap textarea { flex: 1; min-height: 38px; font-size: 12px; }
+.lbc-instr-pin { font-size: 13px; white-space: nowrap; margin-top: 6px; }
